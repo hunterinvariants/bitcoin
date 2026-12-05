@@ -39,6 +39,13 @@ jobs:
           $node = Start-Process (Join-Path $dir 'bitcoind.exe') -PassThru `
             -ArgumentList @('-regtest', '-listen=0', '-connect=0', ('-datadir="{0}"' -f $data))
           try {
+            $cookie = Join-Path $data 'regtest/.cookie'
+            $deadline = (Get-Date).AddSeconds(30)
+            while (!(Test-Path -LiteralPath $cookie -PathType Leaf)) {
+              if ($node.HasExited) { throw "bitcoind exited during startup: $($node.ExitCode)" }
+              if ((Get-Date) -ge $deadline) { throw 'RPC cookie did not appear' }
+              Start-Sleep -Milliseconds 100
+            }
             $cli = Join-Path $dir 'bitcoin-cli.exe'
             $reply = & $cli -regtest "-datadir=$data" -rpcwait -rpcwaittimeout=45 getblockchaininfo
             if ($LASTEXITCODE -ne 0) { throw 'getblockchaininfo failed' }
