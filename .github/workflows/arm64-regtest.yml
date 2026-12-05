@@ -1,0 +1,65 @@
+name: Windows ARM64 regtest
+on:
+  push:
+    branches: ['arm64-31388-regtest-*']
+
+jobs:
+  regtest:
+    runs-on: windows-11-arm
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - name: Download and verify the Sentinel build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw "Unexpected runner architecture: $env:RUNNER_ARCH" }
+          $dir = Join-Path $env:RUNNER_TEMP 'bitcoin-arm64'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          gh release download $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --pattern '*.exe' --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release download failed' }
+          $expected = @{
+            'bitcoind.exe' = 'c53b2c6be5b7f5fdd2dd23daebc229aa39273cb83ded675c04d5a47fc3c94fc4'
+            'bitcoin-cli.exe' = '9ffc9665d5ebd55aee0e5e1cdbcfbd2967c79d826af49baa0bf42d6812cc2871'
+          }
+          foreach ($name in $expected.Keys) {
+            $hash = (Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash
+            if ($hash -ne $expected[$name]) { throw "SHA-256 mismatch for $name" }
+            Write-Output "$hash  $name"
+          }
+
+      - name: Start, query and stop Bitcoin Core
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'bitcoin-arm64'
+          $data = Join-Path $dir 'data'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $node = Start-Process (Join-Path $dir 'bitcoind.exe') -PassThru `
+            -ArgumentList @('-regtest', '-listen=0', '-connect=0', ('-datadir="{0}"' -f $data))
+          try {
+            $cookie = Join-Path $data 'regtest/.cookie'
+            $deadline = (Get-Date).AddSeconds(30)
+            while (!(Test-Path -LiteralPath $cookie -PathType Leaf)) {
+              if ($node.HasExited) { throw "bitcoind exited during startup: $($node.ExitCode)" }
+              if ((Get-Date) -ge $deadline) { throw 'RPC cookie did not appear' }
+              Start-Sleep -Milliseconds 100
+            }
+            $cli = Join-Path $dir 'bitcoin-cli.exe'
+            $reply = & $cli -regtest "-datadir=$data" -rpcwait -rpcwaittimeout=45 getblockchaininfo
+            if ($LASTEXITCODE -ne 0) { throw 'getblockchaininfo failed' }
+            $info = $reply | ConvertFrom-Json
+            if ($info.chain -ne 'regtest' -or $info.blocks -ne 0) { throw 'Unexpected chain state' }
+            & $cli -regtest "-datadir=$data" stop
+            if ($LASTEXITCODE -ne 0 -or !$node.WaitForExit(20000) -or $node.ExitCode -ne 0) {
+              throw 'bitcoind did not shut down cleanly'
+            }
+            Write-Output "PASS: $env:RUNNER_ARCH, chain=$($info.chain), blocks=$($info.blocks)"
+          } catch {
+            $log = Join-Path $data 'regtest/debug.log'
+            if (Test-Path $log) { Get-Content $log -Tail 30 }
+            throw
+          } finally {
+            if (!$node.HasExited) { Stop-Process -Id $node.Id }
+          }
