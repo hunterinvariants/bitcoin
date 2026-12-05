@@ -1,0 +1,58 @@
+name: Windows ARM64 regtest
+on:
+  push:
+    branches: ['arm64-31388-regtest-*']
+
+jobs:
+  regtest:
+    runs-on: windows-11-arm
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - name: Download and verify the Sentinel build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw "Unexpected runner architecture: $env:RUNNER_ARCH" }
+          $dir = Join-Path $env:RUNNER_TEMP 'bitcoin-arm64'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          gh release download $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --pattern '*.exe' --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release download failed' }
+          $expected = @{
+            'bitcoind.exe' = '5f36cd47e86d2d66b0555a445ab046cf37f07143017244d3bb4d1bb3595fa748'
+            'bitcoin-cli.exe' = 'f9e6edbdb30f3fe6d258a82395e0fc72223783d7c8de267ac3deac10fee243dd'
+          }
+          foreach ($name in $expected.Keys) {
+            $hash = (Get-FileHash (Join-Path $dir $name) -Algorithm SHA256).Hash
+            if ($hash -ne $expected[$name]) { throw "SHA-256 mismatch for $name" }
+            Write-Output "$hash  $name"
+          }
+
+      - name: Start, query and stop Bitcoin Core
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'bitcoin-arm64'
+          $data = Join-Path $dir 'data'
+          New-Item -ItemType Directory -Path $data | Out-Null
+          $node = Start-Process (Join-Path $dir 'bitcoind.exe') -PassThru `
+            -ArgumentList @('-regtest', '-listen=0', '-connect=0', ('-datadir="{0}"' -f $data))
+          try {
+            $cli = Join-Path $dir 'bitcoin-cli.exe'
+            $reply = & $cli -regtest "-datadir=$data" -rpcwait -rpcwaittimeout=45 getblockchaininfo
+            if ($LASTEXITCODE -ne 0) { throw 'getblockchaininfo failed' }
+            $info = $reply | ConvertFrom-Json
+            if ($info.chain -ne 'regtest' -or $info.blocks -ne 0) { throw 'Unexpected chain state' }
+            & $cli -regtest "-datadir=$data" stop
+            if ($LASTEXITCODE -ne 0 -or !$node.WaitForExit(20000) -or $node.ExitCode -ne 0) {
+              throw 'bitcoind did not shut down cleanly'
+            }
+            Write-Output "PASS: $env:RUNNER_ARCH, chain=$($info.chain), blocks=$($info.blocks)"
+          } catch {
+            $log = Join-Path $data 'regtest/debug.log'
+            if (Test-Path $log) { Get-Content $log -Tail 30 }
+            throw
+          } finally {
+            if (!$node.HasExited) { Stop-Process -Id $node.Id }
+          }
